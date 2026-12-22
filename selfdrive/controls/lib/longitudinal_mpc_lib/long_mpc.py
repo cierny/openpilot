@@ -59,6 +59,12 @@ CRUISE_MIN_ACCEL = -1.2
 CRUISE_MAX_ACCEL = 1.6
 MIN_X_LEAD_FACTOR = 0.5
 
+# long_tune: gentler braking gets its full extra distance up to the first speed, and no more is added past the second.
+# Without this, closing in on slower highway traffic brakes harder instead of softer.
+SOFT_BRAKE_FADE_V = [12., 20.]
+# softer brakes let a car that cuts in get closer before braking firmly. 0 = closest and softest, 1 = same gap as stock
+SOFT_BRAKE_KEEP_GAP = 0.25
+
 def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
   if personality==log.LongitudinalPersonality.relaxed:
     return 1.0
@@ -85,6 +91,14 @@ def get_stopped_equivalence_factor(v_lead):
 
 def get_safe_obstacle_distance(v_ego, t_follow):
   return (v_ego**2) / (2 * COMFORT_BRAKE) + t_follow * v_ego + STOP_DISTANCE
+
+def get_soft_brake_v2(v):
+  # v^2 with its slope faded to zero over SOFT_BRAKE_FADE_V. Returns value and slope.
+  v0, v1 = SOFT_BRAKE_FADE_V
+  dv = np.clip(v - v0, 0., v1 - v0)
+  value = np.minimum(v, v0)**2 + 2 * v0 * (dv - dv**2 / (2 * (v1 - v0)))
+  slope = 2 * np.minimum(v, v0) * (1. - dv / (v1 - v0))
+  return value, slope
 
 def gen_long_model():
   model = AcadosModel()
@@ -216,6 +230,9 @@ def gen_long_ocp():
 class LongitudinalMpc:
   def __init__(self, dt=DT_MDL):
     self.dt = dt
+    # long_tune: 1.0 is stock, lower brakes earlier and more gently
+    self.brake_scale = 1.0
+    self.cruise_brake_scale = 1.0
     self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
     self.reset()
     self.source = LongitudinalPlanSource.cruise
@@ -281,6 +298,7 @@ class LongitudinalMpc:
     if abs(v_prev - v) > 2.:  # probably only helps if v < v_prev
       for i in range(N+1):
         self.solver.set(i, 'x', self.x0)
+      self.x_sol[:] = self.x0
 
   @staticmethod
   def extrapolate_lead(x_lead, v_lead, a_lead, a_lead_tau):
@@ -324,16 +342,19 @@ class LongitudinalMpc:
     # To estimate a safe distance from a moving lead, we calculate how much stopping
     # distance that lead needs as a minimum. We can add that to the current distance
     # and then treat that as a stopped car/obstacle at this new distance.
-    lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1])
-    lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1])
+    # long_tune: COMFORT_BRAKE is compiled into the solver, so a gentler value is applied through its live
+    # parameters. extra_dist * get_soft_brake_v2(v) is the added stopping distance, 0 with stock tuning.
+    extra_dist = (1. / self.brake_scale - 1.) / (2 * COMFORT_BRAKE)
+    lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1]) + extra_dist * get_soft_brake_v2(lead_xv_0[:,1])[0]
+    lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1]) + extra_dist * get_soft_brake_v2(lead_xv_1[:,1])[0]
 
     # Fake an obstacle for cruise, this ensures smooth acceleration to set speed
     # when the leads are no factor.
-    v_lower = v_ego + (T_IDXS * CRUISE_MIN_ACCEL * 1.05)
+    v_lower = v_ego + (T_IDXS * CRUISE_MIN_ACCEL * self.cruise_brake_scale * 1.05)
     # TODO does this make sense when max_a is negative?
     v_upper = v_ego + (T_IDXS * CRUISE_MAX_ACCEL * 1.05)
     v_cruise_clipped = np.clip(v_cruise * np.ones(N+1), v_lower, v_upper)
-    cruise_obstacle = np.cumsum(T_DIFFS * v_cruise_clipped) + get_safe_obstacle_distance(v_cruise_clipped, t_follow)
+    cruise_obstacle = np.cumsum(T_DIFFS * v_cruise_clipped) + get_safe_obstacle_distance(v_cruise_clipped, t_follow) + extra_dist * get_soft_brake_v2(v_cruise_clipped)[0]
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle, cruise_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]
@@ -345,10 +366,15 @@ class LongitudinalMpc:
 
     self.params[:,0] = ACCEL_MIN
     self.params[:,1] = ACCEL_MAX
-    self.params[:,2] = np.min(x_obstacles, axis=1)
+    # linearize the added distance for v_ego around the previous solution
+    v_plan = np.maximum(self.x_sol[:,1], 0.)
+    soft_v2, soft_slope = get_soft_brake_v2(v_plan)
+    self.params[:,2] = np.min(x_obstacles, axis=1) + extra_dist * (soft_slope * v_plan - soft_v2)
     self.params[:,3] = np.copy(self.a_prev)
-    self.params[:,4] = t_follow
-    self.params[:,5] = LEAD_DANGER_FACTOR
+    self.params[:,4] = t_follow + extra_dist * soft_slope
+    # the larger t_follow also shrinks the "too close" gap, give part of it back
+    self.params[:,5] = LEAD_DANGER_FACTOR + (SOFT_BRAKE_KEEP_GAP * (1. - LEAD_DANGER_FACTOR) * extra_dist * soft_slope * v_plan /
+                                             get_safe_obstacle_distance(v_plan, self.params[:,4]))
 
     self.run()
     if (np.any(lead_xv_0[FCW_IDXS,0] - self.x_sol[FCW_IDXS,0] < CRASH_DISTANCE) and

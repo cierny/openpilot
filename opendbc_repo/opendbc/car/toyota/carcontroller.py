@@ -7,6 +7,7 @@ from opendbc.car.common.filter_simple import FirstOrderFilter, HighPassFilter
 from opendbc.car.common.pid import PIDController
 from opendbc.car.secoc import add_mac, build_sync_mac
 from opendbc.car.interfaces import CarControllerBase
+from openpilot.selfdrive.controls.lib.long_tune import LongTune, permit_braking
 from opendbc.car.toyota import toyotacan
 from opendbc.car.toyota.values import CAR, NO_STOP_TIMER_CAR, TSS2_CAR, \
                                         CarControllerParams, ToyotaFlags, \
@@ -62,6 +63,7 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.last_standstill = False
     self.standstill_req = False
     self.permit_braking = True
+    self.tune = LongTune()
     self.steer_rate_counter = 0
     self.distance_button = 0
 
@@ -261,10 +263,9 @@ class CarController(CarControllerBase, GasInterceptorCarController):
         # Along with rate limiting positive jerk above, this greatly improves gas response time
         # Consider the net acceleration request that the PCM should be applying (pitch included)
         net_acceleration_request_min = min(actuators.accel + accel_due_to_pitch, net_acceleration_request)
-        if net_acceleration_request_min < 0.2 or stopping or not CC.longActive:
-          self.permit_braking = True
-        elif net_acceleration_request_min > 0.3:
-          self.permit_braking = False
+        self.tune.update(not CC.enabled or CS.out.standstill)
+        self.permit_braking = permit_braking(self.tune.coasting, self.permit_braking, net_acceleration_request_min,
+                                             stopping, CC.longActive, CS.out.vEgo, hud_control.leadVisible)
 
         pcm_accel_cmd = pcm_accel_cmd if self.CP.carFingerprint in TSS2_CAR else actuators.accel
         pcm_accel_cmd = float(np.clip(pcm_accel_cmd, self.params.ACCEL_MIN, self.params.ACCEL_MAX))
