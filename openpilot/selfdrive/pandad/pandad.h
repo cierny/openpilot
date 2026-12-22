@@ -20,6 +20,7 @@ public:
   PandaSafety(Panda *panda) : panda_(panda) {}
   void configureSafetyMode(bool is_onroad);
   bool getOffroadMode();
+  bool getForceOnroad();
 
 private:
   void updateMultiplexingMode();

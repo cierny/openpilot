@@ -264,6 +264,7 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     pandaStates = sm['pandaStates']
     peripheralState = sm['peripheralState']
+    force_onroad = params.get_bool("ForceOnroad")
 
     # handle requests to cycle system started state
     if params.get_bool("OnroadCycleRequested"):
@@ -285,8 +286,11 @@ def hardware_thread(end_event, hw_queue) -> None:
         onroad_conditions["ignition"] = False
         cloudlog.error("panda timed out onroad")
 
+    if force_onroad:
+      onroad_conditions["ignition"] = True
+
     # Run at 2Hz, plus either edge of ignition
-    ign_edge = (started_ts is not None) != all(onroad_conditions.values())
+    ign_edge = (started_ts is not None) != (all(onroad_conditions.values()) or force_onroad)
     if (sm.frame % round(SERVICE_LIST['pandaStates'].frequency * DT_HW) != 0) and not ign_edge:
       continue
 
@@ -374,7 +378,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     startup_conditions["not_flashing_chestnut"] = not chestnut.flashing
 
     # user-forced status
-    offroad_mode = params.get_bool("OffroadMode")
+    offroad_mode = params.get_bool("OffroadMode") and not force_onroad
     startup_conditions["not_always_offroad"] = not offroad_mode
     onroad_conditions["not_always_offroad"] = not offroad_mode
 
@@ -388,8 +392,8 @@ def hardware_thread(end_event, hw_queue) -> None:
       msg.deviceState.fanSpeedPercentDesired = 100
 
     # Handle offroad/onroad transition
-    should_start = all(onroad_conditions.values())
-    if started_ts is None:
+    should_start = force_onroad or all(onroad_conditions.values())
+    if started_ts is None and not force_onroad:
       should_start = should_start and all(startup_conditions.values())
 
     if should_start != should_start_prev or (count == 0):

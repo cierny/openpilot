@@ -88,3 +88,8 @@ bool PandaSafety::getOffroadMode() {
   auto offroad_mode = params_.getBool("OffroadMode");
   return offroad_mode;
 }
+
+bool PandaSafety::getForceOnroad() {
+  auto force_onroad = params_.getBool("ForceOnroad");
+  return force_onroad;
+}

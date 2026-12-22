@@ -383,8 +383,9 @@ void pandad_run(Panda *panda) {
         is_onroad = sm["deviceState"].getDeviceState().getStarted();
       }
       engaged_mads = process_mads_heartbeat(&sm);
-      always_offroad = panda_safety.getOffroadMode();
-      process_panda_state(panda, &pm, engaged, engaged_mads, is_onroad, spoofing_started, always_offroad);
+      const bool force_onroad = panda_safety.getForceOnroad();
+      always_offroad = panda_safety.getOffroadMode() && !force_onroad;
+      process_panda_state(panda, &pm, engaged, engaged_mads, is_onroad, spoofing_started || force_onroad, always_offroad);
       panda_safety.configureSafetyMode(is_onroad);
     }
 
