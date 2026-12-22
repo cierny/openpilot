@@ -15,6 +15,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDX
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.controls.lib.long_tune import LongTune, get_model_brake
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 
@@ -40,6 +41,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
     self.fcw = False
     self.dt = dt
+    self.tune = LongTune()
+    self.max_accel = ACCEL_MAX
+    self.model_brake = 0.0
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
 
@@ -89,6 +93,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     prev_output_a_target = self.output_a_target  # the cruise law's lower bound, before update_targets reseeds it
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
 
+    self.tune.update(sm['selfdriveState'].enabled, sm['carState'].standstill)
+    self.mpc.brake_scale = self.tune.brake_scale
+
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
@@ -125,10 +132,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
                   (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
+    if self.tune.chill:
+      candidates.pop()
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
-    self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+
+    max_accel = self.tune.get_max_accel(sm, self.CP, ACCEL_MAX)
+    self.max_accel = float(np.clip(max_accel, self.max_accel - 0.05, self.max_accel + 0.05))
+    self.output_a_target = np.clip(output_a_target, ACCEL_MIN, self.max_accel)
+    a_mpc_later = np.interp(2.0, CONTROL_N_T_IDX, self.a_desired_trajectory)
+    self.model_brake = get_model_brake(self.output_a_target, output_a_target_mpc, a_mpc_later, self.a_cruise)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
@@ -153,6 +167,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     longitudinalPlan.aTarget = float(self.output_a_target)
     longitudinalPlan.shouldStop = bool(self.output_should_stop)
     longitudinalPlan.allowBrake = True
+    longitudinalPlan.deprecated.aTargetMin = self.model_brake  # long_tune: reuses an unused field, read in controlsd_ext
 
     pm.send('longitudinalPlan', plan_send)
 
