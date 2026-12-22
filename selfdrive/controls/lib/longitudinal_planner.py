@@ -14,7 +14,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDX
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.controls.lib.long_tune import LongTune
+from openpilot.selfdrive.controls.lib.long_tune import LongTune, get_no_gas_accel
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 
@@ -56,6 +56,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.fcw = False
     self.dt = dt
     self.tune = LongTune()
+    self.model_brake = 0.0
     self.allow_throttle = True
 
     self.a_desired = init_a
@@ -92,7 +93,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     LongitudinalPlannerSP.update(self, sm)
 
     if len(sm['carControl'].orientationNED) == 3:
-      accel_coast = get_coast_accel(sm['carControl'].orientationNED[1])
+      pitch = sm['carControl'].orientationNED[1]
+      accel_coast = get_no_gas_accel(pitch) if self.tune.coasting else get_coast_accel(pitch)
     else:
       accel_coast = ACCEL_MAX
 
@@ -112,7 +114,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # No change cost when user is controlling the speed, or when standstill
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
-    self.tune.update(not sm['selfdriveState'].enabled or sm['carState'].standstill)
+    self.tune.update(sm['selfdriveState'].enabled, sm['carState'].standstill)
     accel_clip = [ACCEL_MIN, get_max_accel(v_ego) * self.tune.gas_scale]
     steer_angle_without_offset = sm['carState'].steeringAngleDeg - sm['liveParameters'].angleOffsetDeg
     accel_clip = limit_accel_in_turns(v_ego, steer_angle_without_offset, accel_clip, self.CP)
@@ -180,6 +182,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     for idx in range(2):
       accel_clip[idx] = np.clip(accel_clip[idx], self.prev_accel_clip[idx] - 0.05, self.prev_accel_clip[idx] + 0.05)
     self.output_a_target = np.clip(output_a_target, accel_clip[0], accel_clip[1])
+    # long_tune: how much of the braking only the driving model asks for, so coasting can treat it separately
+    self.model_brake = float(min(self.output_a_target - min(output_a_target_mpc, 0.0), 0.0))
     self.prev_accel_clip = accel_clip
 
   def publish(self, sm, pm):
@@ -201,6 +205,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     longitudinalPlan.fcw = self.fcw
 
     longitudinalPlan.aTarget = float(self.output_a_target)
+    longitudinalPlan.deprecated.aTargetMin = self.model_brake  # long_tune: reuses an unused field, read in controlsd_ext
     longitudinalPlan.shouldStop = bool(self.output_should_stop)
     longitudinalPlan.allowBrake = True
     longitudinalPlan.allowThrottle = bool(self.allow_throttle)
